@@ -408,7 +408,38 @@ class TestFlowInitialStateSerialization:
         )
         assert restored.root[0].initial_state == {"id": "x", "foo": "bar"}
 
+    @pytest.mark.parametrize(
+        ("flow_cls", "state_title"),
+        [
+            pytest.param("RecallFlow", "RecallState", id="recall"),
+            pytest.param("EncodingFlow", "EncodingState", id="encoding"),
+        ],
+    )
+    def test_memory_flow_initial_state_writes_and_restores_checkpoint(
+        self, tmp_path: Path, flow_cls: str, state_title: str
+    ) -> None:
+        from crewai.memory.encoding_flow import EncodingFlow
+        from crewai.memory.recall_flow import RecallFlow
 
+        cls = {"RecallFlow": RecallFlow, "EncodingFlow": EncodingFlow}[flow_cls]
+        flow = cls(storage=MagicMock(), llm=MagicMock(), embedder=MagicMock())
+        state = RuntimeState(root=[flow])
+        state._provider = JsonProvider()
+
+        location = state.checkpoint(str(tmp_path))
+
+        saved = json.loads(Path(location).read_text(encoding="utf-8"))
+        wrapped = saved["entities"][0]["initial_state"]
+        assert wrapped[_INITIAL_STATE_CLASS_MARKER].get("title") == state_title
+
+        restored = RuntimeState.from_checkpoint(
+            CheckpointConfig(restore_from=location),
+            context={"from_checkpoint": True},
+        )
+        rehydrated = restored.root[0].initial_state
+        assert isinstance(rehydrated, type)
+        assert issubclass(rehydrated, BaseModel)
+        assert "id" in rehydrated.model_fields
 
 
 class TestJsonProviderFork:
@@ -1803,6 +1834,91 @@ class TestCallbacksAcrossRestore:
         )
         assert len(restored.kickoff().tasks_output) == 2
 
+
+class TestMemoryCheckpointSerialization:
+    """A memory-enabled crew keeps checkpointing while RecallFlow runs."""
+
+    def test_memory_crew_writes_checkpoint_and_restores_without_repeating(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from crewai.events.event_bus import crewai_event_bus
+        from crewai.llms.providers.openai.completion import OpenAICompletion
+        from crewai.memory import recall_flow
+        from crewai.memory.unified_memory import Memory
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+        monkeypatch.setenv("CREWAI_DESERIALIZE_CALLBACKS", "1")
+        monkeypatch.setattr(
+            "crewai.state.checkpoint_listener._handlers_registered", False
+        )
+        monkeypatch.setattr(
+            recall_flow,
+            "embed_texts",
+            lambda _embedder, texts: [[1.0] + [0.0] * 1535 for _ in texts],
+        )
+        crewai_event_bus.reset_runtime_state()
+        _RAN_TASKS.clear()
+        try:
+            memory = Memory(
+                storage=str(tmp_path / "memory"),
+                embedder={
+                    "provider": "openai",
+                    "config": {
+                        "api_key": "offline-fixture",
+                        "model_name": "text-embedding-3-small",
+                    },
+                },
+                llm="gpt-4o-mini",
+                exploration_budget=0,
+                read_only=True,
+            )
+            agent = Agent(
+                role="r",
+                goal="g",
+                backstory="b",
+                llm=LLM(model="gpt-4o-mini"),
+                memory=memory,
+            )
+            first = Task(
+                description="first",
+                expected_output="x",
+                agent=agent,
+                callback=_record_task,
+            )
+            second = Task(description="second", expected_output="y", agent=agent)
+            location = tmp_path / "checkpoints"
+            crew = Crew(
+                agents=[agent],
+                tasks=[first, second],
+                checkpoint=CheckpointConfig(
+                    location=str(location), on_events=["task_completed"]
+                ),
+            )
+            done = "Final Answer: done."
+            with (
+                patch.object(OpenAICompletion, "call", return_value=done),
+                patch.object(OpenAICompletion, "acall", return_value=done),
+            ):
+                result = crew.kickoff()
+            assert len(result.tasks_output) == 2
+            roots = list(location.rglob("*_p-none.json"))
+            assert len(roots) == 1
+            assert _RAN_TASKS == ["first"]
+
+            _RAN_TASKS.clear()
+            restored = Crew.from_checkpoint(
+                CheckpointConfig(restore_from=str(roots[0]))
+            )
+            with (
+                patch.object(OpenAICompletion, "call", return_value=done),
+                patch.object(OpenAICompletion, "acall", return_value=done),
+            ):
+                resumed = restored.kickoff()
+            assert len(resumed.tasks_output) == 2
+            assert _RAN_TASKS == []
+        finally:
+            crewai_event_bus.reset_runtime_state()
+            _RAN_TASKS.clear()
 
 
 def _lineage_order(directory: Path) -> list[dict[str, Any]]:
