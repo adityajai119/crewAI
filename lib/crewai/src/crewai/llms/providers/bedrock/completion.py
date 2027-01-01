@@ -1966,6 +1966,23 @@ class BedrockCompletion(BaseLLM):
             from_agent,
         )
 
+    @staticmethod
+    def _parse_converse_tool_input(arguments: Any) -> dict[str, Any] | None:
+        """Return a Converse tool input mapping, or None if history is corrupt."""
+        if arguments is None:
+            return {}
+        if isinstance(arguments, dict):
+            return arguments
+        if not isinstance(arguments, str):
+            return None
+        if not arguments.strip():
+            return {}
+        try:
+            parsed = json.loads(arguments)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
     def _format_messages_for_converse(
         self, messages: str | list[LLMMessage]
     ) -> tuple[list[LLMMessage], str | None]:
@@ -1981,6 +1998,7 @@ class BedrockCompletion(BaseLLM):
         converse_messages: list[LLMMessage] = []
         system_message: str | None = None
         pending_tool_results: list[dict[str, Any]] = []
+        dropped_tool_result_ids: set[str] = set()
 
         for message in formatted_messages:
             role = message.get("role")
@@ -1989,6 +2007,7 @@ class BedrockCompletion(BaseLLM):
             tool_call_id = message.get("tool_call_id")
 
             if role == "system":
+                dropped_tool_result_ids.clear()
                 # Converse API handles system messages separately
                 if system_message:
                     system_message += f"\n\n{content}"
@@ -1997,6 +2016,8 @@ class BedrockCompletion(BaseLLM):
             elif role == "tool":
                 if not tool_call_id:
                     raise ValueError("Tool message missing required tool_call_id")
+                if tool_call_id in dropped_tool_result_ids:
+                    continue
                 pending_tool_results.append(
                     {
                         "toolResult": {
@@ -2006,6 +2027,9 @@ class BedrockCompletion(BaseLLM):
                     }
                 )
             else:
+                # Suppression applies only to the tool-result batch adjacent to
+                # the assistant turn that contained the malformed call.
+                dropped_tool_result_ids.clear()
                 if pending_tool_results:
                     converse_messages.append(
                         {"role": "user", "content": pending_tool_results}
@@ -2013,23 +2037,49 @@ class BedrockCompletion(BaseLLM):
                     pending_tool_results = []
 
                 if role == "assistant" and tool_calls:
-                    # Convert OpenAI-style tool_calls to Bedrock toolUse format
+                    # Convert OpenAI-style tool_calls to Bedrock toolUse format.
+                    # A malformed call is omitted together with its tool result:
+                    # substituting {} would fabricate arguments the model never
+                    # produced, while leaving its result would break pairing.
                     bedrock_content = []
                     for tc in tool_calls:
                         func = tc.get("function", {})
-                        tool_use_block = {
-                            "toolUse": {
-                                "toolUseId": tc.get("id") or generate_tool_call_id(),
-                                "name": func.get("name", ""),
-                                "input": func.get("arguments", {})
-                                if isinstance(func.get("arguments"), dict)
-                                else json.loads(func.get("arguments", "{}") or "{}"),
+                        raw_tool_call_id = tc.get("id")
+                        tool_use_id = raw_tool_call_id or generate_tool_call_id()
+                        tool_input = self._parse_converse_tool_input(
+                            func.get("arguments")
+                        )
+                        if tool_input is None:
+                            if isinstance(raw_tool_call_id, str):
+                                dropped_tool_result_ids.add(raw_tool_call_id)
+                            logging.warning(
+                                "Dropping Bedrock tool call %s with malformed "
+                                "arguments from history",
+                                tool_use_id,
+                            )
+                            continue
+                        bedrock_content.append(
+                            {
+                                "toolUse": {
+                                    "toolUseId": tool_use_id,
+                                    "name": func.get("name", ""),
+                                    "input": tool_input,
+                                }
                             }
-                        }
-                        bedrock_content.append(tool_use_block)
-                    converse_messages.append(
-                        {"role": "assistant", "content": bedrock_content}
-                    )
+                        )
+                    if bedrock_content:
+                        converse_messages.append(
+                            {"role": "assistant", "content": bedrock_content}
+                        )
+                    elif content:
+                        converse_messages.append(
+                            {
+                                "role": "assistant",
+                                "content": content
+                                if isinstance(content, list)
+                                else [{"text": content}],
+                            }
+                        )
                 else:
                     if isinstance(content, list):
                         converse_messages.append({"role": role, "content": content})
