@@ -36,7 +36,7 @@ jobs:
           enable-cache: false
 
       - name: Install the project
-        run: uv sync --all-groups --all-extras
+        run: uv sync --all-groups --all-extras -q
 
       - name: Confirm new tests fail on upstream main
         run: |
@@ -44,7 +44,7 @@ jobs:
           git checkout FETCH_HEAD -- lib/crewai/src/crewai
           cp /tmp/pally11828/test_abandoned_runs.py lib/crewai/tests/agents/test_abandoned_runs.py
           set +e
-          timeout 900 uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py -q -o addopts= -n 0
+          timeout 900 uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py -q -o addopts= -n 0 --tb=line
           code=$?
           echo "BASELINE_EXIT=$code"
           set -e
@@ -65,8 +65,8 @@ jobs:
           uv run ruff format $FILES
           uv run ruff check $FILES
           uv run ruff format --check $FILES
-          uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py lib/crewai/tests/agents/test_task_max_execution_time.py -q -o addopts= -n 0
-          uv run pytest lib/crewai/tests/agents/test_kickoff_harness.py lib/crewai/tests/agents/test_agent_execution_timeout.py lib/crewai/tests/agents/test_runs_sharing_an_agent.py lib/crewai/tests/agents/test_planning_runs.py lib/crewai/tests/agents/test_agent_reasoning.py lib/crewai/tests/test_task.py -q -o addopts= -n 0
+          uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py lib/crewai/tests/agents/test_task_max_execution_time.py -q -o addopts= -n 0 --tb=short
+          uv run pytest lib/crewai/tests/agents/test_kickoff_harness.py lib/crewai/tests/agents/test_agent_execution_timeout.py lib/crewai/tests/agents/test_runs_sharing_an_agent.py lib/crewai/tests/agents/test_planning_runs.py lib/crewai/tests/agents/test_agent_reasoning.py lib/crewai/tests/test_task.py -q -o addopts= -n 0 --tb=short
 
       - name: Commit and push PR branch
         run: |
