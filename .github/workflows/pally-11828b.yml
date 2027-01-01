@@ -1,0 +1,77 @@
+name: pally 11828 extend verify and push
+
+on:
+  push:
+    branches: [pally-test-11828b]
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Save patch helpers
+        run: |
+          mkdir -p /tmp/pally11828
+          cp pally_patch/apply.py /tmp/pally11828/apply.py
+          cp pally_patch/test_abandoned_runs.py /tmp/pally11828/test_abandoned_runs.py
+
+      - name: Check out the PR head
+        run: |
+          git config user.name "adityajai119"
+          git config user.email "tummalamohanaditya119@gmail.com"
+          git fetch --depth=1 origin fix/max-execution-time-task-stop
+          git checkout -B work-ext FETCH_HEAD
+          git log -1 --oneline
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.4"
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Install the project
+        run: uv sync --all-groups --all-extras
+
+      - name: Confirm new tests fail on upstream main
+        run: |
+          git fetch --depth=1 https://github.com/crewAIInc/crewAI main
+          git checkout FETCH_HEAD -- lib/crewai/src/crewai
+          cp /tmp/pally11828/test_abandoned_runs.py lib/crewai/tests/agents/test_abandoned_runs.py
+          set +e
+          timeout 900 uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py -q -o addopts= -n 0
+          code=$?
+          echo "BASELINE_EXIT=$code"
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "new regression tests unexpectedly passed on main"
+            exit 1
+          fi
+
+      - name: Apply the extended fix and copy tests
+        run: |
+          git checkout work-ext -- lib/crewai/src/crewai
+          python3 /tmp/pally11828/apply.py
+          cp /tmp/pally11828/test_abandoned_runs.py lib/crewai/tests/agents/test_abandoned_runs.py
+
+      - name: Format, lint and run tests
+        run: |
+          FILES="lib/crewai/src/crewai/utilities/run_guard.py lib/crewai/src/crewai/agent/core.py lib/crewai/src/crewai/agents/agent_executor.py lib/crewai/src/crewai/agents/step_executor.py lib/crewai/src/crewai/crew.py lib/crewai/src/crewai/tools/tool_usage.py lib/crewai/src/crewai/tools/agent_tools/base_agent_tools.py lib/crewai/src/crewai/utilities/agent_utils.py lib/crewai/src/crewai/utilities/reasoning_handler.py lib/crewai/tests/agents/test_abandoned_runs.py"
+          uv run ruff format $FILES
+          uv run ruff check $FILES
+          uv run ruff format --check $FILES
+          uv run pytest lib/crewai/tests/agents/test_abandoned_runs.py lib/crewai/tests/agents/test_task_max_execution_time.py -q -o addopts= -n 0
+          uv run pytest lib/crewai/tests/agents/test_kickoff_harness.py lib/crewai/tests/agents/test_agent_execution_timeout.py lib/crewai/tests/agents/test_runs_sharing_an_agent.py lib/crewai/tests/agents/test_planning_runs.py lib/crewai/tests/agents/test_agent_reasoning.py lib/crewai/tests/test_task.py -q -o addopts= -n 0
+
+      - name: Commit and push PR branch
+        run: |
+          git add lib/crewai/src/crewai lib/crewai/tests/agents/test_abandoned_runs.py
+          git diff --cached --stat
+          git commit -m "fix(agent): stop abandoned runs before any new model or tool call"
+          git push origin HEAD:fix/max-execution-time-task-stop
+          echo "HEAD_SHA=$(git rev-parse HEAD)"
