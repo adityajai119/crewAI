@@ -1619,6 +1619,54 @@ class TestParallelAbortCancelsPendingSiblings:
         source = inspect.getsource(AgentExecutor.execute_native_tool)
         assert "cancel_futures=True" in source
 
+    def test_pool_does_not_block_the_abort_on_a_slow_sibling(self) -> None:
+        """A deliberate abort must not wait for in-flight sibling tools."""
+        import threading
+        import time
+
+        from crewai.agents.agent_executor import AgentExecutor
+        from crewai.hooks.dispatch import HookAborted
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def fake_tool_call(tool_call: Any) -> dict[str, Any]:
+            if tool_call.id == "slow":
+                started.set()
+                release.wait(timeout=2.0)
+                finished.set()
+                return {"call_id": "slow", "func_name": "slow", "result": "ok"}
+            assert started.wait(timeout=1.0), "slow sibling never started"
+            raise HookAborted(reason="denied by policy")
+
+        agent = Agent(role="r", goal="g", backstory="b")
+        executor = AgentExecutor(agent=agent, llm=agent.llm, task=None)
+        executor.state.pending_tool_calls = [
+            SimpleNamespace(
+                id="slow",
+                function=SimpleNamespace(name="slow", arguments="{}"),
+            ),
+            SimpleNamespace(
+                id="deny",
+                function=SimpleNamespace(name="deny", arguments="{}"),
+            ),
+        ]
+        executor._execute_single_native_tool_call = fake_tool_call  # type: ignore[method-assign]
+
+        started_at = time.monotonic()
+        try:
+            with pytest.raises(HookAborted):
+                executor.execute_native_tool()
+            elapsed = time.monotonic() - started_at
+        finally:
+            release.set()
+            finished.wait(timeout=2.0)
+
+        assert elapsed < 0.5, (
+            f"abort waited {elapsed:.2f}s for an in-flight sibling tool"
+        )
+
 
 class TestKickoffResetsTheAccessor:
     def test_last_tool_failures_does_not_grow_across_kickoffs(self) -> None:

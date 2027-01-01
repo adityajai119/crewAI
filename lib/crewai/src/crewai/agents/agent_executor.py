@@ -2441,7 +2441,9 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
         execution_results: list[dict[str, Any]] = []
         if should_parallelize:
             max_workers = min(8, len(runnable_tool_calls))
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=max_workers)
+            aborted = False
+            try:
                 future_to_idx = {
                     pool.submit(
                         contextvars.copy_context().run,
@@ -2464,6 +2466,7 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
                         # Ones already in flight cannot be interrupted -- Python
                         # threads are not cancellable -- so a concurrent tool may
                         # still complete before the abort surfaces.
+                        aborted = True
                         pool.shutdown(wait=False, cancel_futures=True)
                         raise
                     except Exception as e:
@@ -2481,6 +2484,9 @@ class AgentExecutor(Flow[AgentExecutorState], BaseAgentExecutor):
                 execution_results = [
                     result for result in ordered_results if result is not None
                 ]
+            finally:
+                if not aborted:
+                    pool.shutdown(wait=True)
         else:
             # Execute sequentially so result_as_answer tools can short-circuit
             # immediately without running remaining calls.
